@@ -13,17 +13,35 @@ $message = '';
 $message_type = '';
 
 // Handle stock adjustment
-if ($_POST && isset($_POST['action']) && $_POST['action'] === 'adjust_stock') {
-    $barang_id = sanitizeInput($_POST['barang_id']);
-    $adjustment = sanitizeInput($_POST['adjustment']);
-    $reason = sanitizeInput($_POST['reason']);
-    
-    if ($barang->updateStok($barang_id, $adjustment)) {
-        // Log stock adjustment (optional)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'adjust_stock') {
+    try {
+        $barang_id = filter_var($_POST['barang_id'] ?? '', FILTER_VALIDATE_INT);
+        $adjustment = filter_var($_POST['adjustment'] ?? '', FILTER_VALIDATE_INT);
+        $reason = trim((string)($_POST['reason'] ?? ''));
+
+        if ($barang_id === false || $barang_id <= 0) {
+            throw new Exception('Barang tidak valid.');
+        }
+        if ($adjustment === false || $adjustment === 0) {
+            throw new Exception('Jumlah penyesuaian harus berupa bilangan bulat selain 0.');
+        }
+        if ($reason === '') {
+            throw new Exception('Alasan penyesuaian wajib diisi.');
+        }
+
+        $db->beginTransaction();
+        if (!$barang->updateStok($barang_id, $adjustment)) {
+            throw new Exception('Gagal menyesuaikan stok! Pastikan stok mencukupi dan tidak menjadi negatif.');
+        }
+        $db->commit();
+
         $message = 'Stok berhasil disesuaikan!';
         $message_type = 'success';
-    } else {
-        $message = 'Gagal menyesuaikan stok!';
+    } catch (Exception $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        $message = $e->getMessage();
         $message_type = 'error';
     }
 }
@@ -105,8 +123,8 @@ if (isset($query)) {
             <!-- Content -->
             <div class="content">
                 <?php if ($message): ?>
-                    <div class="alert alert-<?php echo $message_type; ?>">
-                        <?php echo $message; ?>
+                    <div class="alert alert-<?php echo htmlspecialchars($message_type, ENT_QUOTES, 'UTF-8'); ?>">
+                        <?php echo htmlspecialchars($message, ENT_QUOTES, 'UTF-8'); ?>
                     </div>
                 <?php endif; ?>
 
@@ -137,6 +155,7 @@ if (isset($query)) {
                 <div class="form-container">
                     <h3>Penyesuaian Stok</h3>
                     <form method="POST">
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="action" value="adjust_stock">
                         
                         <div class="form-row">
@@ -148,8 +167,8 @@ if (isset($query)) {
                                     $barang_stmt = $barang->readAll();
                                     while ($row = $barang_stmt->fetch(PDO::FETCH_ASSOC)): 
                                     ?>
-                                        <option value="<?php echo $row['id']; ?>">
-                                            <?php echo $row['nama_barang'] . ' (Stok: ' . $row['stok'] . ')'; ?>
+                                        <option value="<?php echo (int)$row['id']; ?>">
+                                            <?php echo htmlspecialchars($row['nama_barang'] . ' (Stok: ' . $row['stok'] . ')', ENT_QUOTES, 'UTF-8'); ?>
                                         </option>
                                     <?php endwhile; ?>
                                 </select>
@@ -194,9 +213,9 @@ if (isset($query)) {
                         <tbody>
                             <?php while ($row = $stmt->fetch(PDO::FETCH_ASSOC)): ?>
                             <tr>
-                                <td><?php echo $row['kode_barang']; ?></td>
-                                <td><?php echo $row['nama_barang']; ?></td>
-                                <td><?php echo $row['nama_kategori']; ?></td>
+                                <td><?php echo htmlspecialchars($row['kode_barang'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo htmlspecialchars($row['nama_barang'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo htmlspecialchars($row['nama_kategori'] ?? '-', ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td>
                                     <span class="badge <?php echo $row['stok'] <= $row['stok_minimum'] ? 'badge-danger' : 'badge-success'; ?>">
                                         <?php echo $row['stok']; ?>

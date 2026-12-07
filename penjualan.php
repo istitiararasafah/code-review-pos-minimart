@@ -15,8 +15,10 @@ $penjualan = new Penjualan($db);
 $customer = new Customer($db);
 $pengaturan = new Pengaturan($db);
 
-// Get PPN setting
+// Get PPN and max admin transaction discount settings
 $ppn_persen = floatval($pengaturan->get('ppn_persen') ?? 10);
+$maks_diskon_persen = min(100.0, max(0.0, floatval($pengaturan->get('maks_diskon_persen') ?? 20)));
+$is_admin_pos = (($_SESSION['user_role'] ?? '') === 'admin');
 
 $message = '';
 $message_type = '';
@@ -24,7 +26,7 @@ $message_type = '';
 // Handle AJAX requests
 if (isset($_GET['action'])) {
     header('Content-Type: application/json');
-    
+
     switch ($_GET['action']) {
         case 'search_barang':
             $keyword = sanitizeInput($_GET['keyword']);
@@ -35,7 +37,7 @@ if (isset($_GET['action'])) {
             }
             echo json_encode($results);
             exit;
-            
+
         case 'get_barang':
             $barang_id = sanitizeInput($_GET['barang_id']);
             $barang->id = $barang_id;
@@ -56,58 +58,185 @@ if (isset($_GET['action'])) {
 }
 
 // Handle transaction submission
-if ($_POST && isset($_POST['action']) && $_POST['action'] === 'process_transaction') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'process_transaction') {
     try {
+        $raw_items = json_decode($_POST['items'] ?? '', true);
+        if (!is_array($raw_items) || empty($raw_items)) {
+            throw new Exception('Keranjang belanja tidak boleh kosong');
+        }
+
+        // Only accept barang_id and qty per item; aggregate duplicate barang_id
+        $requested_quantities = [];
+        foreach ($raw_items as $raw_item) {
+            if (
+                !is_array($raw_item)
+                || !isset($raw_item['barang_id'], $raw_item['qty'])
+                || is_bool($raw_item['barang_id'])
+                || is_bool($raw_item['qty'])
+            ) {
+                throw new Exception('Format item tidak valid');
+            }
+            $barang_id = filter_var($raw_item['barang_id'], FILTER_VALIDATE_INT);
+            $qty = filter_var($raw_item['qty'], FILTER_VALIDATE_INT);
+            if ($barang_id === false || $barang_id <= 0 || $qty === false || $qty <= 0) {
+                throw new Exception('ID barang dan jumlah harus berupa bilangan bulat positif');
+            }
+            if (!isset($requested_quantities[$barang_id])) {
+                $requested_quantities[$barang_id] = 0;
+            }
+            if ($qty > PHP_INT_MAX - $requested_quantities[$barang_id]) {
+                throw new Exception('Jumlah item tidak valid');
+            }
+            $requested_quantities[$barang_id] += $qty;
+        }
+
+        if (!isset($_POST['bayar'])) {
+            throw new Exception('Jumlah bayar tidak valid');
+        }
+        $bayar_raw = parseIdr($_POST['bayar']);
+        if ($bayar_raw === null || !is_finite($bayar_raw) || $bayar_raw < 0) {
+            throw new Exception('Jumlah bayar tidak valid');
+        }
+        $bayar = round($bayar_raw, 2);
+
+        $customer_id = null;
+        if (isset($_POST['customer_id']) && $_POST['customer_id'] !== '') {
+            $parsed_customer_id = filter_var($_POST['customer_id'], FILTER_VALIDATE_INT);
+            if ($parsed_customer_id === false || $parsed_customer_id <= 0) {
+                throw new Exception('Customer tidak valid');
+            }
+            $cust_stmt = $db->prepare("SELECT id FROM customer WHERE id = :id LIMIT 1");
+            $cust_stmt->bindValue(':id', $parsed_customer_id, PDO::PARAM_INT);
+            $cust_stmt->execute();
+            if (!$cust_stmt->fetch(PDO::FETCH_ASSOC)) {
+                throw new Exception('Customer tidak ditemukan');
+            }
+            $customer_id = $parsed_customer_id;
+        }
+
+        $note = (isset($_POST['note']) && trim((string)$_POST['note']) !== '') ? sanitizeInput($_POST['note']) : null;
+
         $db->beginTransaction();
-        
+
+        // Fetch authoritative prices, item discounts, and stock from DB
+        $barang_stmt = $db->prepare(
+            "SELECT id, nama_barang, harga_jual, diskon, stok FROM barang WHERE id = :id FOR UPDATE"
+        );
+        $computed_items = [];
+        $subtotal = 0.0;
+
+        foreach ($requested_quantities as $barang_id => $qty) {
+            $barang_stmt->bindValue(':id', $barang_id, PDO::PARAM_INT);
+            $barang_stmt->execute();
+            $barang_row = $barang_stmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$barang_row) {
+                throw new Exception('Barang tidak ditemukan');
+            }
+
+            $stok = intval($barang_row['stok']);
+            if ($stok < $qty) {
+                throw new Exception('Stok barang ' . $barang_row['nama_barang'] . ' tidak mencukupi');
+            }
+
+            $harga_satuan = round(max(0.0, floatval($barang_row['harga_jual'])), 2);
+            $line_gross = round($harga_satuan * $qty, 2);
+            $raw_item_diskon = floatval($barang_row['diskon'] ?? 0);
+            $item_diskon = round(min(max(0.0, $raw_item_diskon), $line_gross), 2);
+            $item_subtotal = round($line_gross - $item_diskon, 2);
+
+            $subtotal = round($subtotal + $item_subtotal, 2);
+
+            $computed_items[] = [
+                'barang_id' => $barang_id,
+                'jumlah' => $qty,
+                'harga_satuan' => $harga_satuan,
+                'diskon' => $item_diskon,
+                'subtotal' => $item_subtotal,
+            ];
+        }
+
+        // Recompute all transaction totals on the server
+        // Kasir cannot give any discount outside master item discount; admin can give transaction discount up to max %
+        $diskon_transaksi = 0.0;
+        if ($is_admin_pos && isset($_POST['diskon']) && trim((string)$_POST['diskon']) !== '') {
+            $parsed_diskon = parseIdr($_POST['diskon']);
+            if ($parsed_diskon === null || !is_finite($parsed_diskon) || $parsed_diskon < 0) {
+                throw new Exception('Nominal diskon transaksi tidak valid');
+            }
+            $maks_diskon_nominal = round($subtotal * ($maks_diskon_persen / 100), 2);
+            if (round($parsed_diskon, 2) > $maks_diskon_nominal) {
+                throw new Exception(
+                    'Diskon transaksi melebihi batas maksimal ' . $maks_diskon_persen . '% dari subtotal (' . formatCurrency($maks_diskon_nominal) . ')'
+                );
+            }
+            $diskon_transaksi = round($parsed_diskon, 2);
+        }
+
+        $subtotal_after_diskon = max(0.0, round($subtotal - $diskon_transaksi, 2));
+        $ppn_persen_server = max(0.0, floatval($pengaturan->get('ppn_persen') ?? 10));
+        $ppn = round($subtotal_after_diskon * ($ppn_persen_server / 100), 2);
+        $total_harga = round($subtotal_after_diskon + $ppn, 2);
+
+        if ($bayar < $total_harga) {
+            throw new Exception('Jumlah bayar kurang dari total harga');
+        }
+
+        $kembalian = round($bayar - $total_harga, 2);
+
         // Create penjualan record
         $penjualan->no_transaksi = $penjualan->generateNoTransaksi();
         $penjualan->user_id = $_SESSION['user_id'];
-        $penjualan->customer_id = !empty($_POST['customer_id']) ? sanitizeInput($_POST['customer_id']) : null;
-        $penjualan->diskon = sanitizeInput($_POST['diskon']);
-        $penjualan->ppn = sanitizeInput($_POST['ppn']);
-        $penjualan->total_harga = sanitizeInput($_POST['total_harga']);
-        $penjualan->total_bayar = sanitizeInput($_POST['total_bayar']);
-        $penjualan->kembalian = sanitizeInput($_POST['kembalian']);
-        $penjualan->note = !empty($_POST['note']) ? sanitizeInput($_POST['note']) : null;
-        
+        $penjualan->customer_id = $customer_id;
+        $penjualan->diskon = $diskon_transaksi;
+        $penjualan->ppn = $ppn;
+        $penjualan->total_harga = $total_harga;
+        $penjualan->total_bayar = $bayar;
+        $penjualan->kembalian = $kembalian;
+        $penjualan->note = $note;
+
         if (!$penjualan->create()) {
             throw new Exception('Gagal membuat transaksi');
         }
-        
+
         $penjualan_id = $db->lastInsertId();
-        
-        // Process detail penjualan
-        $items = json_decode($_POST['items'], true);
-        foreach ($items as $item) {
-            // Insert detail penjualan
-            $detail_query = "INSERT INTO detail_penjualan (penjualan_id, barang_id, jumlah, harga_satuan, diskon, subtotal) 
-                             VALUES (:penjualan_id, :barang_id, :jumlah, :harga_satuan, :diskon, :subtotal)";
-            $detail_stmt = $db->prepare($detail_query);
-            $detail_stmt->bindParam(':penjualan_id', $penjualan_id);
-            $detail_stmt->bindParam(':barang_id', $item['id']);
-            $detail_stmt->bindParam(':jumlah', $item['quantity']);
-            $detail_stmt->bindParam(':harga_satuan', $item['price']);
-            $item_diskon = isset($item['diskon']) ? $item['diskon'] : 0;
-            $detail_stmt->bindParam(':diskon', $item_diskon);
-            $detail_stmt->bindParam(':subtotal', $item['subtotal']);
-            
+
+        // Insert detail penjualan and update stock
+        $detail_query = "INSERT INTO detail_penjualan (penjualan_id, barang_id, jumlah, harga_satuan, diskon, subtotal)
+                         VALUES (:penjualan_id, :barang_id, :jumlah, :harga_satuan, :diskon, :subtotal)";
+        $detail_stmt = $db->prepare($detail_query);
+        $stok_stmt = $db->prepare("UPDATE barang SET stok = stok - :qty WHERE id = :id AND stok >= :qty_check");
+
+        foreach ($computed_items as $item) {
+            $detail_stmt->bindValue(':penjualan_id', $penjualan_id, PDO::PARAM_INT);
+            $detail_stmt->bindValue(':barang_id', $item['barang_id'], PDO::PARAM_INT);
+            $detail_stmt->bindValue(':jumlah', $item['jumlah'], PDO::PARAM_INT);
+            $detail_stmt->bindValue(':harga_satuan', $item['harga_satuan']);
+            $detail_stmt->bindValue(':diskon', $item['diskon']);
+            $detail_stmt->bindValue(':subtotal', $item['subtotal']);
+
             if (!$detail_stmt->execute()) {
                 throw new Exception('Gagal menyimpan detail penjualan');
             }
-            
-            // Update stok barang
-            $barang->updateStok($item['id'], -$item['quantity']);
+
+            $stok_stmt->bindValue(':qty', $item['jumlah'], PDO::PARAM_INT);
+            $stok_stmt->bindValue(':qty_check', $item['jumlah'], PDO::PARAM_INT);
+            $stok_stmt->bindValue(':id', $item['barang_id'], PDO::PARAM_INT);
+            if (!$stok_stmt->execute() || $stok_stmt->rowCount() !== 1) {
+                throw new Exception('Gagal memperbarui stok barang');
+            }
         }
-        
+
         $db->commit();
-        
+
         // Redirect to receipt
         header('Location: struk.php?id=' . $penjualan_id);
         exit();
-        
+
     } catch (Exception $e) {
-        $db->rollBack();
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
         $message = 'Error: ' . $e->getMessage();
         $message_type = 'error';
     }
@@ -120,6 +249,7 @@ $customer_stmt->execute();
 
 <!DOCTYPE html>
 <html lang="id">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -133,28 +263,28 @@ $customer_stmt->execute();
             gap: 20px;
             height: calc(100vh - 120px);
         }
-        
+
         .product-section {
             background: white;
             border-radius: 10px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
             padding: 20px;
             overflow-y: auto;
         }
-        
+
         .cart-section {
             background: white;
             border-radius: 10px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
             padding: 20px;
             display: flex;
             flex-direction: column;
         }
-        
+
         .search-box {
             margin-bottom: 20px;
         }
-        
+
         .search-box input {
             width: 100%;
             padding: 12px;
@@ -162,13 +292,13 @@ $customer_stmt->execute();
             border-radius: 5px;
             font-size: 16px;
         }
-        
+
         .product-grid {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
             gap: 15px;
         }
-        
+
         .product-card {
             border: 1px solid #e1e1e1;
             border-radius: 8px;
@@ -176,34 +306,34 @@ $customer_stmt->execute();
             cursor: pointer;
             transition: all 0.3s ease;
         }
-        
+
         .product-card:hover {
             border-color: #3498db;
             box-shadow: 0 2px 8px rgba(52, 152, 219, 0.2);
         }
-        
+
         .product-card.selected {
             border-color: #27ae60;
             background: #f8fff8;
         }
-        
+
         .product-name {
             font-weight: 600;
             margin-bottom: 5px;
             color: #2c3e50;
         }
-        
+
         .product-price {
             color: #27ae60;
             font-weight: bold;
             margin-bottom: 5px;
         }
-        
+
         .product-stock {
             font-size: 12px;
             color: #7f8c8d;
         }
-        
+
         .cart-items {
             flex: 1;
             overflow-y: auto;
@@ -211,25 +341,25 @@ $customer_stmt->execute();
             max-height: calc(100vh - 500px);
             padding-right: 5px;
         }
-        
+
         .cart-items::-webkit-scrollbar {
             width: 6px;
         }
-        
+
         .cart-items::-webkit-scrollbar-track {
             background: #f1f1f1;
             border-radius: 10px;
         }
-        
+
         .cart-items::-webkit-scrollbar-thumb {
             background: #888;
             border-radius: 10px;
         }
-        
+
         .cart-items::-webkit-scrollbar-thumb:hover {
             background: #555;
         }
-        
+
         .cart-item {
             background: #f8f9fa;
             border: 1px solid #e1e1e1;
@@ -238,24 +368,24 @@ $customer_stmt->execute();
             margin-bottom: 12px;
             transition: all 0.3s ease;
         }
-        
+
         .cart-item:hover {
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
             border-color: #3498db;
         }
-        
+
         .item-header-row {
             display: flex;
             justify-content: space-between;
             align-items: flex-start;
             margin-bottom: 10px;
         }
-        
+
         .item-info {
             flex: 1;
             min-width: 0;
         }
-        
+
         .item-name {
             font-weight: 600;
             font-size: 14px;
@@ -263,7 +393,7 @@ $customer_stmt->execute();
             margin-bottom: 5px;
             word-wrap: break-word;
         }
-        
+
         .item-details {
             display: flex;
             flex-direction: column;
@@ -271,18 +401,18 @@ $customer_stmt->execute();
             font-size: 12px;
             color: #7f8c8d;
         }
-        
+
         .item-price-row {
             display: flex;
             align-items: center;
             gap: 8px;
             flex-wrap: wrap;
         }
-        
+
         .item-price {
             color: #7f8c8d;
         }
-        
+
         .item-diskon-badge {
             background: #ffe6e6;
             color: #e74c3c;
@@ -291,14 +421,14 @@ $customer_stmt->execute();
             font-size: 11px;
             font-weight: 600;
         }
-        
+
         .item-subtotal {
             font-weight: bold;
             color: #27ae60;
             font-size: 14px;
             margin-top: 5px;
         }
-        
+
         .item-controls {
             display: flex;
             flex-direction: column;
@@ -306,20 +436,20 @@ $customer_stmt->execute();
             align-items: flex-end;
             min-width: 140px;
         }
-        
+
         .control-group {
             display: flex;
             flex-direction: column;
             gap: 5px;
             width: 100%;
         }
-        
+
         .control-label {
             font-size: 10px;
             color: #7f8c8d;
             font-weight: 500;
         }
-        
+
         .quantity-control {
             display: flex;
             align-items: center;
@@ -329,7 +459,7 @@ $customer_stmt->execute();
             border-radius: 5px;
             padding: 2px;
         }
-        
+
         .quantity-control button {
             width: 28px;
             height: 28px;
@@ -344,16 +474,16 @@ $customer_stmt->execute();
             align-items: center;
             justify-content: center;
         }
-        
+
         .quantity-control button:hover {
             background: #e9ecef;
             transform: scale(1.1);
         }
-        
+
         .quantity-control button:active {
             transform: scale(0.95);
         }
-        
+
         .quantity-control input {
             width: 45px;
             text-align: center;
@@ -363,7 +493,7 @@ $customer_stmt->execute();
             font-weight: 600;
             background: transparent;
         }
-        
+
         .diskon-input-group {
             display: flex;
             align-items: center;
@@ -373,7 +503,7 @@ $customer_stmt->execute();
             border-radius: 5px;
             padding: 4px 8px;
         }
-        
+
         .diskon-input-group input {
             width: 70px;
             border: none;
@@ -382,7 +512,7 @@ $customer_stmt->execute();
             text-align: right;
             background: transparent;
         }
-        
+
         .btn-remove {
             width: 100%;
             padding: 6px 12px;
@@ -395,35 +525,35 @@ $customer_stmt->execute();
             font-weight: 600;
             transition: all 0.2s ease;
         }
-        
+
         .btn-remove:hover {
             background: #c0392b;
             transform: translateY(-1px);
         }
-        
+
         .empty-cart {
             text-align: center;
             padding: 40px 20px;
             color: #7f8c8d;
         }
-        
+
         .empty-cart-icon {
             font-size: 48px;
             margin-bottom: 10px;
             opacity: 0.5;
         }
-        
+
         .cart-summary {
             border-top: 2px solid #e1e1e1;
             padding-top: 20px;
         }
-        
+
         .summary-row {
             display: flex;
             justify-content: space-between;
             margin-bottom: 10px;
         }
-        
+
         .summary-row.total {
             font-weight: bold;
             font-size: 18px;
@@ -432,11 +562,11 @@ $customer_stmt->execute();
             padding-top: 10px;
             margin-top: 10px;
         }
-        
+
         .payment-section {
             margin-top: 20px;
         }
-        
+
         .payment-section input,
         .payment-section select {
             width: 100%;
@@ -446,18 +576,18 @@ $customer_stmt->execute();
             font-size: 16px;
             margin-bottom: 10px;
         }
-        
+
         .payment-section .form-group {
             margin-bottom: 15px;
         }
-        
+
         .payment-section .form-group label {
             display: block;
             margin-bottom: 5px;
             font-weight: 500;
             color: #2c3e50;
         }
-        
+
         .btn-process {
             width: 100%;
             padding: 15px;
@@ -470,21 +600,22 @@ $customer_stmt->execute();
             cursor: pointer;
             transition: background 0.3s ease;
         }
-        
+
         .btn-process:hover {
             background: #229954;
         }
-        
+
         .btn-process:disabled {
             background: #bdc3c7;
             cursor: not-allowed;
         }
     </style>
 </head>
+
 <body>
     <div class="main-container">
         <!-- Sidebar -->
-        <?php 
+        <?php
         $role = $_SESSION['user_role'];
         require_once 'sidebar.php'; ?>
 
@@ -507,8 +638,8 @@ $customer_stmt->execute();
             <!-- Content -->
             <div class="content">
                 <?php if ($message): ?>
-                    <div class="alert alert-<?php echo $message_type; ?>">
-                        <?php echo $message; ?>
+                    <div class="alert alert-<?php echo htmlspecialchars($message_type, ENT_QUOTES, 'UTF-8'); ?>">
+                        <?php echo htmlspecialchars($message, ENT_QUOTES, 'UTF-8'); ?>
                     </div>
                 <?php endif; ?>
 
@@ -518,7 +649,7 @@ $customer_stmt->execute();
                         <div class="search-box">
                             <input type="text" id="searchInput" placeholder="Cari barang..." onkeyup="searchProducts()">
                         </div>
-                        
+
                         <div id="productGrid" class="product-grid">
                             <!-- Products will be loaded here -->
                         </div>
@@ -527,22 +658,24 @@ $customer_stmt->execute();
                     <!-- Cart Section -->
                     <div class="cart-section">
                         <h3>Keranjang Belanja</h3>
-                        
+
                         <div class="cart-items" id="cartItems">
                             <p style="text-align: center; color: #7f8c8d; padding: 20px;">
                                 Keranjang kosong
                             </p>
                         </div>
-                        
+
                         <div class="cart-summary">
                             <div class="summary-row">
                                 <span>Subtotal:</span>
                                 <span id="subtotal">Rp 0</span>
                             </div>
+                            <?php if ($is_admin_pos): ?>
                             <div class="summary-row">
-                                <span>Diskon:</span>
+                                <span>Diskon Admin:</span>
                                 <span id="diskonDisplay">Rp 0</span>
                             </div>
+                            <?php endif; ?>
                             <div class="summary-row">
                                 <span>PPN (<?php echo $ppn_persen; ?>%):</span>
                                 <span id="ppn">Rp 0</span>
@@ -552,23 +685,25 @@ $customer_stmt->execute();
                                 <span id="total">Rp 0</span>
                             </div>
                         </div>
-                        
+
                         <div class="payment-section">
                             <div class="form-group">
                                 <label for="customer_id">Customer</label>
                                 <select id="customer_id" name="customer_id">
                                     <option value="">Pilih customer</option>
-                                    <?php 
+                                    <?php
                                     while ($row = $customer_stmt->fetch(PDO::FETCH_ASSOC)): ?>
-                                        <option value="<?php echo $row['id']; ?>"><?php echo $row['nama_customer']; ?></option>
+                                        <option value="<?php echo (int)$row['id']; ?>"><?php echo htmlspecialchars($row['nama_customer'], ENT_QUOTES, 'UTF-8'); ?></option>
                                     <?php endwhile; ?>
                                 </select>
                             </div>
+                            <?php if ($is_admin_pos): ?>
                             <div class="form-group">
-                                <label for="diskonInput">Diskon (Rp)</label>
-                                <input type="number" id="diskonInput" placeholder="Masukkan diskon" value="0" min="0" onkeyup="updateSummary()" onchange="updateSummary()">
+                                <label for="diskonInput">Diskon Transaksi (IDR - Maks. <?php echo $maks_diskon_persen; ?>%)</label>
+                                <input type="text" inputmode="numeric" id="diskonInput" class="idr-input" placeholder="Rp 0" value="Rp 0">
                             </div>
-                            <input type="number" id="paymentInput" placeholder="Jumlah Bayar" onkeyup="calculateChange()">
+                            <?php endif; ?>
+                            <input type="text" inputmode="numeric" id="paymentInput" class="idr-input" placeholder="Jumlah Bayar (Rp)">
                             <div class="summary-row">
                                 <span>Kembalian:</span>
                                 <span id="change">Rp 0</span>
@@ -584,18 +719,29 @@ $customer_stmt->execute();
         </main>
     </div>
 
+    <script src="assets/js/idr.js"></script>
     <script>
+        const IS_ADMIN_POS = <?php echo $is_admin_pos ? 'true' : 'false'; ?>;
+        const MAKS_DISKON_PERSEN = <?php echo json_encode($maks_diskon_persen); ?>;
         let cart = [];
         let products = [];
 
         // Load products on page load
-        window.onload = function() {
+        window.onload = function () {
             searchProducts();
+            const paymentEl = document.getElementById('paymentInput');
+            if (paymentEl) {
+                attachIDRInput(paymentEl, calculateChange);
+            }
+            const diskonEl = document.getElementById('diskonInput');
+            if (diskonEl) {
+                attachIDRInput(diskonEl, updateSummary);
+            }
         };
 
         function searchProducts() {
             const keyword = document.getElementById('searchInput').value;
-            
+
             fetch(`penjualan.php?action=search_barang&keyword=${encodeURIComponent(keyword)}`)
                 .then(response => response.json())
                 .then(data => {
@@ -613,13 +759,13 @@ $customer_stmt->execute();
                 const productCard = document.createElement('div');
                 productCard.className = 'product-card';
                 productCard.onclick = () => addToCart(product);
-                
+
                 productCard.innerHTML = `
-                    <div class="product-name">${product.nama_barang}</div>
+                    <div class="product-name">${escapeHtml(product.nama_barang)}</div>
                     <div class="product-price">${formatCurrency(product.harga_jual)}</div>
-                    <div class="product-stock">Stok: ${product.stok} ${product.satuan}</div>
+                    <div class="product-stock">Stok: ${escapeHtml(product.stok)} ${escapeHtml(product.satuan)}</div>
                 `;
-                
+
                 grid.appendChild(productCard);
             });
         }
@@ -630,8 +776,8 @@ $customer_stmt->execute();
                 return;
             }
 
-            const existingItem = cart.find(item => item.id === product.id);
-            
+            const existingItem = cart.find(item => Number(item.id) === Number(product.id));
+
             if (existingItem) {
                 if (existingItem.quantity < product.stok) {
                     existingItem.quantity++;
@@ -639,28 +785,24 @@ $customer_stmt->execute();
                     alert('Stok tidak mencukupi!');
                     return;
                 }
-                // Update diskon jika belum ada atau tetap gunakan yang sudah ada
-                if (existingItem.diskon === undefined || existingItem.diskon === 0) {
-                    existingItem.diskon = parseFloat(product.diskon || 0);
-                }
             } else {
                 cart.push({
-                    id: product.id,
+                    id: parseInt(product.id, 10),
                     kode_barang: product.kode_barang,
                     nama_barang: product.nama_barang,
                     price: parseFloat(product.harga_jual),
-                    diskon: parseFloat(product.diskon || 0),
+                    diskon: Math.max(0, parseFloat(product.diskon || 0)),
                     quantity: 1,
-                    max_stock: product.stok
+                    max_stock: parseInt(product.stok, 10)
                 });
             }
-            
+
             updateCartDisplay();
         }
 
         function updateCartDisplay() {
             const cartItems = document.getElementById('cartItems');
-            
+
             if (cart.length === 0) {
                 cartItems.innerHTML = `
                     <div class="empty-cart">
@@ -674,30 +816,31 @@ $customer_stmt->execute();
             }
 
             cartItems.innerHTML = '';
-            
+
             cart.forEach((item, index) => {
                 const cartItem = document.createElement('div');
                 cartItem.className = 'cart-item';
-                
-                const itemSubtotal = (item.price * item.quantity) - (item.diskon || 0);
-                const itemTotalBeforeDiskon = item.price * item.quantity;
-                
+
+                const itemTotalBeforeDiskon = round2(item.price * item.quantity);
+                const appliedDiskon = round2(Math.min(Math.max(0, item.diskon || 0), itemTotalBeforeDiskon));
+                const itemSubtotal = round2(itemTotalBeforeDiskon - appliedDiskon);
+
                 cartItem.innerHTML = `
                     <div class="item-header-row">
                         <div class="item-info">
-                            <div class="item-name">${item.nama_barang}</div>
+                            <div class="item-name">${escapeHtml(item.nama_barang)}</div>
                             <div class="item-details">
                                 <div class="item-price-row">
                                     <span class="item-price">${formatCurrency(item.price)} × ${item.quantity}</span>
-                                    ${item.diskon > 0 ? `<span class="item-diskon-badge">Diskon: ${formatCurrency(item.diskon)}</span>` : ''}
+                                    ${appliedDiskon > 0 ? `<span class="item-diskon-badge">Diskon: ${formatCurrency(appliedDiskon)}</span>` : ''}
                                 </div>
-                                ${item.diskon > 0 ? `
+                                ${appliedDiskon > 0 ? `
                                     <div style="font-size: 11px; color: #999; text-decoration: line-through;">
                                         ${formatCurrency(itemTotalBeforeDiskon)}
                                     </div>
                                 ` : ''}
                                 <div class="item-subtotal">
-                                    Subtotal: ${formatCurrency(Math.max(0, itemSubtotal))}
+                                    Subtotal: ${formatCurrency(itemSubtotal)}
                                 </div>
                             </div>
                         </div>
@@ -713,31 +856,22 @@ $customer_stmt->execute();
                                 <button onclick="updateQuantity(${index}, 1)" title="Tambah">+</button>
                             </div>
                         </div>
-                        <div class="control-group">
-                            <label class="control-label">Diskon (Rp)</label>
-                            <div class="diskon-input-group">
-                                <input type="number" value="${item.diskon || 0}" min="0" step="100" 
-                                       placeholder="0"
-                                       onchange="updateItemDiskon(${index}, this.value)" 
-                                       onkeyup="updateItemDiskon(${index}, this.value)">
-                            </div>
-                        </div>
                         <button onclick="removeFromCart(${index})" class="btn-remove" title="Hapus dari keranjang">
                             🗑️ Hapus
                         </button>
                     </div>
                 `;
-                
+
                 cartItems.appendChild(cartItem);
             });
-            
+
             updateSummary();
         }
 
         function updateQuantity(index, change) {
             const item = cart[index];
             const newQuantity = item.quantity + change;
-            
+
             if (newQuantity >= 1 && newQuantity <= item.max_stock) {
                 item.quantity = newQuantity;
                 updateCartDisplay();
@@ -746,8 +880,8 @@ $customer_stmt->execute();
 
         function setQuantity(index, value) {
             const item = cart[index];
-            const newQuantity = parseInt(value);
-            
+            const newQuantity = parseInt(value, 10);
+
             if (newQuantity >= 1 && newQuantity <= item.max_stock) {
                 item.quantity = newQuantity;
                 updateCartDisplay();
@@ -759,101 +893,126 @@ $customer_stmt->execute();
             updateCartDisplay();
         }
 
-        function updateItemDiskon(index, diskonValue) {
-            const item = cart[index];
-            item.diskon = parseFloat(diskonValue) || 0;
-            updateCartDisplay();
+        function computeTotals() {
+            const subtotal = round2(cart.reduce((sum, item) => {
+                const gross = round2(item.price * item.quantity);
+                const appliedDiskon = round2(Math.min(Math.max(0, item.diskon || 0), gross));
+                return sum + round2(gross - appliedDiskon);
+            }, 0));
+
+            let diskon = 0;
+            if (IS_ADMIN_POS) {
+                const diskonEl = document.getElementById('diskonInput');
+                const rawDiskon = diskonEl ? Math.max(0, parseIDR(diskonEl.value)) : 0;
+                const maxDiskonNominal = round2(subtotal * (MAKS_DISKON_PERSEN / 100));
+                diskon = round2(Math.min(rawDiskon, maxDiskonNominal));
+            }
+
+            const subtotalAfterDiskon = Math.max(0, round2(subtotal - diskon));
+            const ppnPersen = <?php echo max(0, $ppn_persen); ?>;
+            const ppn = round2(subtotalAfterDiskon * (ppnPersen / 100));
+            const total = round2(subtotalAfterDiskon + ppn);
+
+            return { subtotal, diskon, ppn, total };
         }
 
         function updateSummary() {
-            // Hitung subtotal dengan diskon per item
-            const subtotal = cart.reduce((sum, item) => {
-                const itemSubtotal = (item.price * item.quantity) - (item.diskon || 0);
-                return sum + Math.max(0, itemSubtotal);
-            }, 0);
-            
-            const diskon = parseFloat(document.getElementById('diskonInput').value) || 0;
-            const subtotalAfterDiskon = Math.max(0, subtotal - diskon);
-            const ppnPersen = <?php echo $ppn_persen; ?>;
-            const ppn = subtotalAfterDiskon * (ppnPersen / 100);
-            const total = subtotalAfterDiskon + ppn;
-            
+            const { subtotal, diskon, ppn, total } = computeTotals();
+
             document.getElementById('subtotal').textContent = formatCurrency(subtotal);
-            document.getElementById('diskonDisplay').textContent = formatCurrency(diskon);
+            const diskonDisplay = document.getElementById('diskonDisplay');
+            if (diskonDisplay) {
+                diskonDisplay.textContent = formatCurrency(diskon);
+            }
             document.getElementById('ppn').textContent = formatCurrency(ppn);
             document.getElementById('total').textContent = formatCurrency(total);
-            
+
             calculateChange();
         }
 
         function calculateChange() {
-            // Hitung subtotal dengan diskon per item
-            const subtotal = cart.reduce((sum, item) => {
-                const itemSubtotal = (item.price * item.quantity) - (item.diskon || 0);
-                return sum + Math.max(0, itemSubtotal);
-            }, 0);
-            
-            const diskon = parseFloat(document.getElementById('diskonInput').value) || 0;
-            const subtotalAfterDiskon = Math.max(0, subtotal - diskon);
-            const ppnPersen = <?php echo $ppn_persen; ?>;
-            const totalWithPPN = subtotalAfterDiskon * (1 + (ppnPersen / 100));
-            const payment = parseFloat(document.getElementById('paymentInput').value) || 0;
-            const change = payment - totalWithPPN;
-            
+            const { total } = computeTotals();
+            const payment = round2(parseIDR(document.getElementById('paymentInput').value));
+            const change = round2(payment - total);
+
             document.getElementById('change').textContent = formatCurrency(Math.max(0, change));
-            
+
             const processBtn = document.getElementById('processBtn');
-            processBtn.disabled = cart.length === 0 || payment < totalWithPPN;
+            processBtn.disabled = cart.length === 0 || payment < total;
         }
 
         function processTransaction() {
-            // Hitung subtotal dengan diskon per item
-            const subtotal = cart.reduce((sum, item) => {
-                const itemSubtotal = (item.price * item.quantity) - (item.diskon || 0);
-                return sum + Math.max(0, itemSubtotal);
-            }, 0);
-            
-            const diskon = parseFloat(document.getElementById('diskonInput').value) || 0;
-            const subtotalAfterDiskon = Math.max(0, subtotal - diskon);
-            const ppnPersen = <?php echo $ppn_persen; ?>;
-            const ppn = subtotalAfterDiskon * (ppnPersen / 100);
-            const totalWithPPN = subtotalAfterDiskon + ppn;
-            const payment = parseFloat(document.getElementById('paymentInput').value);
-            const change = payment - totalWithPPN;
+            if (cart.length === 0) {
+                alert('Keranjang belanja kosong!');
+                return;
+            }
+
+            const { subtotal, diskon, total } = computeTotals();
+            if (IS_ADMIN_POS) {
+                const diskonEl = document.getElementById('diskonInput');
+                const rawDiskon = diskonEl ? parseIDR(diskonEl.value) : 0;
+                const maxDiskonNominal = round2(subtotal * (MAKS_DISKON_PERSEN / 100));
+                if (rawDiskon > maxDiskonNominal) {
+                    alert('Diskon transaksi melebihi batas maksimal ' + MAKS_DISKON_PERSEN + '% (' + formatCurrency(maxDiskonNominal) + ')');
+                    return;
+                }
+            }
+
+            const paymentRaw = document.getElementById('paymentInput').value;
+            const payment = round2(parseIDR(paymentRaw));
             const customerId = document.getElementById('customer_id').value;
             const note = document.getElementById('note').value;
-            
-            if (payment < totalWithPPN) {
+
+            if (String(paymentRaw || '').trim() === '' || isNaN(payment) || payment < total) {
                 alert('Jumlah bayar kurang!');
                 return;
             }
-            
-            // Calculate subtotal for each item (with item discount, without PPN)
-            cart.forEach(item => {
-                item.subtotal = Math.max(0, (item.price * item.quantity) - (item.diskon || 0));
-            });
-            
+
+            const payloadItems = cart.map(item => ({
+                barang_id: item.id,
+                qty: item.quantity
+            }));
+
             const form = document.createElement('form');
             form.method = 'POST';
-            form.innerHTML = `
-                <input type="hidden" name="action" value="process_transaction">
-                <input type="hidden" name="items" value='${JSON.stringify(cart)}'>
-                <input type="hidden" name="customer_id" value="${customerId}">
-                <input type="hidden" name="diskon" value="${diskon}">
-                <input type="hidden" name="ppn" value="${ppn}">
-                <input type="hidden" name="total_harga" value="${totalWithPPN}">
-                <input type="hidden" name="total_bayar" value="${payment}">
-                <input type="hidden" name="kembalian" value="${change}">
-                <input type="hidden" name="note" value="${note}">
-            `;
-            
+
+            const fields = {
+                csrf_token: <?php echo json_encode(csrf_token()); ?>,
+                action: 'process_transaction',
+                items: JSON.stringify(payloadItems),
+                bayar: String(payment),
+                customer_id: customerId,
+                note: note
+            };
+            if (IS_ADMIN_POS && diskon > 0) {
+                fields.diskon = String(diskon);
+            }
+
+            Object.entries(fields).forEach(([name, value]) => {
+                const input = document.createElement('input');
+                input.type = 'hidden';
+                input.name = name;
+                input.value = value;
+                form.appendChild(input);
+            });
+
             document.body.appendChild(form);
             form.submit();
         }
 
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+        }
+
         function formatCurrency(amount) {
-            return 'Rp ' + new Intl.NumberFormat('id-ID').format(amount);
+            return formatIDR(amount);
         }
     </script>
 </body>
+
 </html>

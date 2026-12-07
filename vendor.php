@@ -99,8 +99,8 @@ $stmt = $vendor->readAll();
             <!-- Content -->
             <div class="content">
                 <?php if ($message): ?>
-                    <div class="alert alert-<?php echo $message_type; ?>">
-                        <?php echo $message; ?>
+                    <div class="alert alert-<?php echo htmlspecialchars($message_type, ENT_QUOTES, 'UTF-8'); ?>">
+                        <?php echo htmlspecialchars($message, ENT_QUOTES, 'UTF-8'); ?>
                     </div>
                 <?php endif; ?>
 
@@ -108,6 +108,7 @@ $stmt = $vendor->readAll();
                 <div class="form-container">
                     <h2>Tambah vendor Baru</h2>
                     <form method="POST">
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="action" value="create">
                         
                         <div class="form-row">
@@ -157,16 +158,16 @@ $stmt = $vendor->readAll();
                         <tbody>
                             <?php while ($row = $stmt->fetch(PDO::FETCH_ASSOC)): ?>
                             <tr>
-                                <td><?php echo $row['id']; ?></td>
-                                <td><?php echo $row['nama_vendor']; ?></td>
-                                <td><?php echo $row['alamat'] ?: '-'; ?></td>
-                                <td><?php echo $row['telepon'] ?: '-'; ?></td>
-                                <td><?php echo $row['email'] ?: '-'; ?></td>
+                                <td><?php echo (int)$row['id']; ?></td>
+                                <td><?php echo htmlspecialchars($row['nama_vendor'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo $row['alamat'] ? htmlspecialchars($row['alamat'], ENT_QUOTES, 'UTF-8') : '-'; ?></td>
+                                <td><?php echo $row['telepon'] ? htmlspecialchars($row['telepon'], ENT_QUOTES, 'UTF-8') : '-'; ?></td>
+                                <td><?php echo $row['email'] ? htmlspecialchars($row['email'], ENT_QUOTES, 'UTF-8') : '-'; ?></td>
                                 <td><?php echo date('d/m/Y', strtotime($row['created_at'])); ?></td>
                                 <td>
-                                    <button onclick="editvendor(<?php echo htmlspecialchars(json_encode($row)); ?>)" 
+                                    <button onclick="editvendor(<?php echo htmlspecialchars(json_encode($row), ENT_QUOTES, 'UTF-8'); ?>)" 
                                             class="btn btn-warning btn-sm">Edit</button>
-                                    <button onclick="deletevendor(<?php echo $row['id']; ?>)" 
+                                    <button onclick="deletevendor(<?php echo (int)$row['id']; ?>)" 
                                             class="btn btn-danger btn-sm">Hapus</button>
                                 </td>
                             </tr>
@@ -183,6 +184,7 @@ $stmt = $vendor->readAll();
         <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: white; padding: 30px; border-radius: 10px; width: 90%; max-width: 600px; max-height: 90%; overflow-y: auto;">
             <h2>Edit vendor</h2>
             <form method="POST" id="editForm">
+                <?php echo csrf_field(); ?>
                 <input type="hidden" name="action" value="update">
                 <input type="hidden" name="id" id="edit_id">
                 
@@ -235,10 +237,21 @@ $stmt = $vendor->readAll();
             if (confirm('Apakah Anda yakin ingin menghapus vendor ini?')) {
                 const form = document.createElement('form');
                 form.method = 'POST';
-                form.innerHTML = `
-                    <input type="hidden" name="action" value="delete">
-                    <input type="hidden" name="id" value="${id}">
-                `;
+
+                const fields = {
+                    csrf_token: <?php echo json_encode(csrf_token()); ?>,
+                    action: 'delete',
+                    id: String(id)
+                };
+
+                Object.entries(fields).forEach(([name, value]) => {
+                    const input = document.createElement('input');
+                    input.type = 'hidden';
+                    input.name = name;
+                    input.value = value;
+                    form.appendChild(input);
+                });
+
                 document.body.appendChild(form);
                 form.submit();
             }

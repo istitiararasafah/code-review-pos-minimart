@@ -160,6 +160,7 @@ INSERT INTO pengaturan (kunci, nilai) VALUES
 ('telepon_toko', ''),
 ('email_toko', ''),
 ('ppn_persen', '10'),
+('maks_diskon_persen', '20'),
 ('footer_struk', 'Terima kasih atas kunjungan Anda!'),
 ('warna_primary', '#667eea'),
 ('warna_secondary', '#764ba2'),
@@ -169,3 +170,12 @@ INSERT INTO pengaturan (kunci, nilai) VALUES
 ('warna_danger', '#e74c3c'),
 ('warna_warning', '#f39c12'),
 ('warna_info', '#3498db');
+
+-- Tabel Login Attempts (Brute-force protection)
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(50) NOT NULL,
+    ip_address VARCHAR(45) NOT NULL,
+    attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_login_attempts_lookup (username, ip_address, attempted_at)
+);

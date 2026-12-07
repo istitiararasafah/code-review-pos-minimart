@@ -79,9 +79,18 @@ $current_page = basename($_SERVER['PHP_SELF']);
                 <?php endif; ?>
                 
                 <li class="nav-item">
-                    <a href="logout.php" class="nav-link <?php echo ($current_page === 'logout.php') ? 'active' : ''; ?>">
-                        <i>🚪</i> Logout
+                    <a href="ganti_password.php" class="nav-link <?php echo ($current_page === 'ganti_password.php') ? 'active' : ''; ?>">
+                        <i>🔑</i> Ganti Password
                     </a>
+                </li>
+
+                <li class="nav-item">
+                    <form method="POST" action="logout.php" style="margin: 0;">
+                        <?php echo csrf_field(); ?>
+                        <button type="submit" class="nav-link" style="width: 100%; background: none; border: none; text-align: left; cursor: pointer; font: inherit;">
+                            <i>🚪</i> Logout
+                        </button>
+                    </form>
                 </li>
             </ul>
         </nav>

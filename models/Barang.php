@@ -29,17 +29,19 @@ class Barang {
 
         $stmt = $this->conn->prepare($query);
 
-        $this->kode_barang = htmlspecialchars(strip_tags($this->kode_barang));
-        $this->nama_barang = htmlspecialchars(strip_tags($this->nama_barang));
-        $this->kategori_id = htmlspecialchars(strip_tags($this->kategori_id));
-        $this->satuan = htmlspecialchars(strip_tags($this->satuan));
-        $this->harga_beli = htmlspecialchars(strip_tags($this->harga_beli));
-        $this->harga_jual = htmlspecialchars(strip_tags($this->harga_jual));
-        $this->diskon = htmlspecialchars(strip_tags($this->diskon));
-        $this->stok = htmlspecialchars(strip_tags($this->stok));
-        $this->stok_minimum = htmlspecialchars(strip_tags($this->stok_minimum));
-        $this->tanggal_expired = htmlspecialchars(strip_tags($this->tanggal_expired));
-        $this->deskripsi = htmlspecialchars(strip_tags($this->deskripsi));
+        $this->kode_barang = htmlspecialchars(strip_tags($this->kode_barang), ENT_QUOTES, 'UTF-8');
+        $this->nama_barang = htmlspecialchars(strip_tags($this->nama_barang), ENT_QUOTES, 'UTF-8');
+        $this->kategori_id = htmlspecialchars(strip_tags($this->kategori_id), ENT_QUOTES, 'UTF-8');
+        $this->satuan = htmlspecialchars(strip_tags($this->satuan), ENT_QUOTES, 'UTF-8');
+        $this->harga_beli = htmlspecialchars(strip_tags($this->harga_beli), ENT_QUOTES, 'UTF-8');
+        $this->harga_jual = htmlspecialchars(strip_tags($this->harga_jual), ENT_QUOTES, 'UTF-8');
+        $this->diskon = htmlspecialchars(strip_tags($this->diskon), ENT_QUOTES, 'UTF-8');
+        $this->stok = htmlspecialchars(strip_tags($this->stok), ENT_QUOTES, 'UTF-8');
+        $this->stok_minimum = htmlspecialchars(strip_tags($this->stok_minimum), ENT_QUOTES, 'UTF-8');
+        $this->tanggal_expired = ($this->tanggal_expired !== null && trim((string)$this->tanggal_expired) !== '')
+            ? htmlspecialchars(strip_tags($this->tanggal_expired), ENT_QUOTES, 'UTF-8')
+            : null;
+        $this->deskripsi = htmlspecialchars(strip_tags((string)$this->deskripsi), ENT_QUOTES, 'UTF-8');
 
         $stmt->bindParam(':kode_barang', $this->kode_barang);
         $stmt->bindParam(':nama_barang', $this->nama_barang);
@@ -50,7 +52,11 @@ class Barang {
         $stmt->bindParam(':diskon', $this->diskon);
         $stmt->bindParam(':stok', $this->stok);
         $stmt->bindParam(':stok_minimum', $this->stok_minimum);
-        $stmt->bindParam(':tanggal_expired', $this->tanggal_expired);
+        if ($this->tanggal_expired === null) {
+            $stmt->bindValue(':tanggal_expired', null, PDO::PARAM_NULL);
+        } else {
+            $stmt->bindParam(':tanggal_expired', $this->tanggal_expired);
+        }
         $stmt->bindParam(':deskripsi', $this->deskripsi);
 
         if ($stmt->execute()) {
@@ -109,18 +115,20 @@ class Barang {
 
         $stmt = $this->conn->prepare($query);
 
-        $this->kode_barang = htmlspecialchars(strip_tags($this->kode_barang));
-        $this->nama_barang = htmlspecialchars(strip_tags($this->nama_barang));
-        $this->kategori_id = htmlspecialchars(strip_tags($this->kategori_id));
-        $this->satuan = htmlspecialchars(strip_tags($this->satuan));
-        $this->harga_beli = htmlspecialchars(strip_tags($this->harga_beli));
-        $this->harga_jual = htmlspecialchars(strip_tags($this->harga_jual));
-        $this->diskon = htmlspecialchars(strip_tags($this->diskon));
-        $this->stok = htmlspecialchars(strip_tags($this->stok));
-        $this->stok_minimum = htmlspecialchars(strip_tags($this->stok_minimum));
-        $this->tanggal_expired = htmlspecialchars(strip_tags($this->tanggal_expired));
-        $this->deskripsi = htmlspecialchars(strip_tags($this->deskripsi));
-        $this->id = htmlspecialchars(strip_tags($this->id));
+        $this->kode_barang = htmlspecialchars(strip_tags($this->kode_barang), ENT_QUOTES, 'UTF-8');
+        $this->nama_barang = htmlspecialchars(strip_tags($this->nama_barang), ENT_QUOTES, 'UTF-8');
+        $this->kategori_id = htmlspecialchars(strip_tags($this->kategori_id), ENT_QUOTES, 'UTF-8');
+        $this->satuan = htmlspecialchars(strip_tags($this->satuan), ENT_QUOTES, 'UTF-8');
+        $this->harga_beli = htmlspecialchars(strip_tags($this->harga_beli), ENT_QUOTES, 'UTF-8');
+        $this->harga_jual = htmlspecialchars(strip_tags($this->harga_jual), ENT_QUOTES, 'UTF-8');
+        $this->diskon = htmlspecialchars(strip_tags($this->diskon), ENT_QUOTES, 'UTF-8');
+        $this->stok = htmlspecialchars(strip_tags($this->stok), ENT_QUOTES, 'UTF-8');
+        $this->stok_minimum = htmlspecialchars(strip_tags($this->stok_minimum), ENT_QUOTES, 'UTF-8');
+        $this->tanggal_expired = ($this->tanggal_expired !== null && trim((string)$this->tanggal_expired) !== '')
+            ? htmlspecialchars(strip_tags($this->tanggal_expired), ENT_QUOTES, 'UTF-8')
+            : null;
+        $this->deskripsi = htmlspecialchars(strip_tags((string)$this->deskripsi), ENT_QUOTES, 'UTF-8');
+        $this->id = htmlspecialchars(strip_tags($this->id), ENT_QUOTES, 'UTF-8');
 
         $stmt->bindParam(':kode_barang', $this->kode_barang);
         $stmt->bindParam(':nama_barang', $this->nama_barang);
@@ -131,7 +139,11 @@ class Barang {
         $stmt->bindParam(':diskon', $this->diskon);
         $stmt->bindParam(':stok', $this->stok);
         $stmt->bindParam(':stok_minimum', $this->stok_minimum);
-        $stmt->bindParam(':tanggal_expired', $this->tanggal_expired);
+        if ($this->tanggal_expired === null) {
+            $stmt->bindValue(':tanggal_expired', null, PDO::PARAM_NULL);
+        } else {
+            $stmt->bindParam(':tanggal_expired', $this->tanggal_expired);
+        }
         $stmt->bindParam(':deskripsi', $this->deskripsi);
         $stmt->bindParam(':id', $this->id);
 
@@ -155,16 +167,71 @@ class Barang {
     }
 
     public function updateStok($barang_id, $jumlah) {
-        $query = "UPDATE " . $this->table_name . " SET stok = stok + :jumlah WHERE id = :id";
-
-        $stmt = $this->conn->prepare($query);
-        $stmt->bindParam(':jumlah', $jumlah);
-        $stmt->bindParam(':id', $barang_id);
-
-        if ($stmt->execute()) {
-            return true;
+        $id = filter_var($barang_id, FILTER_VALIDATE_INT);
+        $delta = filter_var($jumlah, FILTER_VALIDATE_INT);
+        if ($id === false || $id <= 0 || $delta === false || $delta === 0) {
+            return false;
         }
-        return false;
+
+        $startedTransaction = !$this->conn->inTransaction();
+        if ($startedTransaction) {
+            $this->conn->beginTransaction();
+        }
+
+        try {
+            $lockStmt = $this->conn->prepare(
+                "SELECT stok FROM " . $this->table_name . " WHERE id = :id FOR UPDATE"
+            );
+            $lockStmt->bindValue(':id', $id, PDO::PARAM_INT);
+            $lockStmt->execute();
+            $row = $lockStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$row) {
+                if ($startedTransaction && $this->conn->inTransaction()) {
+                    $this->conn->rollBack();
+                }
+                return false;
+            }
+
+            if ($delta < 0) {
+                $qty = abs($delta);
+                if (intval($row['stok']) < $qty) {
+                    if ($startedTransaction && $this->conn->inTransaction()) {
+                        $this->conn->rollBack();
+                    }
+                    return false;
+                }
+                $stmt = $this->conn->prepare(
+                    "UPDATE " . $this->table_name . " SET stok = stok - :qty WHERE id = :id AND stok >= :qty_check"
+                );
+                $stmt->bindValue(':qty', $qty, PDO::PARAM_INT);
+                $stmt->bindValue(':qty_check', $qty, PDO::PARAM_INT);
+                $stmt->bindValue(':id', $id, PDO::PARAM_INT);
+            } else {
+                $stmt = $this->conn->prepare(
+                    "UPDATE " . $this->table_name . " SET stok = stok + :qty WHERE id = :id"
+                );
+                $stmt->bindValue(':qty', $delta, PDO::PARAM_INT);
+                $stmt->bindValue(':id', $id, PDO::PARAM_INT);
+            }
+
+            if (!$stmt->execute() || $stmt->rowCount() !== 1) {
+                if ($startedTransaction && $this->conn->inTransaction()) {
+                    $this->conn->rollBack();
+                }
+                return false;
+            }
+
+            if ($startedTransaction) {
+                $this->conn->commit();
+            }
+            return true;
+        } catch (Exception $e) {
+            if ($startedTransaction && $this->conn->inTransaction()) {
+                $this->conn->rollBack();
+            }
+            return false;
+        }
     }
 
     public function getTotalbarang() {

@@ -12,66 +12,206 @@ $user = new User($db);
 $message = '';
 $message_type = '';
 
+const PASSWORD_MIN_LENGTH = 8;
+$allowed_roles = ['admin', 'kasir', 'gudang'];
+
 // Handle form submission
-if ($_POST) {
-    if (isset($_POST['action'])) {
-        switch ($_POST['action']) {
-            case 'create':
-                $user->username = sanitizeInput($_POST['username']);
-                $user->password = $_POST['password'];
-                $user->nama_lengkap = sanitizeInput($_POST['nama_lengkap']);
-                $user->email = sanitizeInput($_POST['email']);
-                $user->role = sanitizeInput($_POST['role']);
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    switch ($_POST['action']) {
+        case 'create':
+            try {
+                $username = trim((string)($_POST['username'] ?? ''));
+                $raw_password = (string)($_POST['password'] ?? '');
+                $nama_lengkap = trim((string)($_POST['nama_lengkap'] ?? ''));
+                $email = trim((string)($_POST['email'] ?? ''));
+                $new_role = trim((string)($_POST['role'] ?? ''));
 
-                if ($user->create()) {
-                    $message = 'User berhasil ditambahkan!';
-                    $message_type = 'success';
-                } else {
-                    $message = 'Gagal menambahkan user!';
-                    $message_type = 'error';
+                if ($username === '' || $nama_lengkap === '' || $new_role === '') {
+                    throw new Exception('Username, nama lengkap, dan role wajib diisi!');
                 }
-                break;
-
-            case 'update':
-                $user->id = sanitizeInput($_POST['id']);
-                $user->username = sanitizeInput($_POST['username']);
-                $user->nama_lengkap = sanitizeInput($_POST['nama_lengkap']);
-                $user->email = sanitizeInput($_POST['email']);
-                $user->role = sanitizeInput($_POST['role']);
-
-                if ($user->update()) {
-                    $message = 'User berhasil diperbarui!';
-                    $message_type = 'success';
-                } else {
-                    $message = 'Gagal memperbarui user!';
-                    $message_type = 'error';
+                if (!in_array($new_role, $allowed_roles, true)) {
+                    throw new Exception('Role tidak valid!');
                 }
-                break;
-
-            case 'delete':
-                $user->id = sanitizeInput($_POST['id']);
-                if ($user->delete()) {
-                    $message = 'User berhasil dihapus!';
-                    $message_type = 'success';
-                } else {
-                    $message = 'Gagal menghapus user!';
-                    $message_type = 'error';
+                if (strlen($raw_password) < PASSWORD_MIN_LENGTH) {
+                    throw new Exception('Password minimal harus ' . PASSWORD_MIN_LENGTH . ' karakter!');
                 }
-                break;
-
-            case 'change_password':
-                $user->id = sanitizeInput($_POST['id']);
-                $new_password = $_POST['new_password'];
-                
-                if ($user->changePassword($new_password)) {
-                    $message = 'Password berhasil diubah!';
-                    $message_type = 'success';
-                } else {
-                    $message = 'Gagal mengubah password!';
-                    $message_type = 'error';
+                if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    throw new Exception('Format email tidak valid!');
                 }
-                break;
-        }
+
+                $dup_stmt = $db->prepare("SELECT id FROM users WHERE username = :username LIMIT 1");
+                $dup_stmt->bindValue(':username', $username);
+                $dup_stmt->execute();
+                if ($dup_stmt->fetch(PDO::FETCH_ASSOC)) {
+                    throw new Exception('Username "' . $username . '" sudah digunakan! Silakan pilih username lain.');
+                }
+
+                $user->username = $username;
+                $user->password = $raw_password;
+                $user->nama_lengkap = $nama_lengkap;
+                $user->email = $email;
+                $user->role = $new_role;
+
+                if (!$user->create()) {
+                    throw new Exception('Gagal menambahkan user!');
+                }
+
+                $message = 'User dengan role ' . ucfirst($new_role) . ' berhasil ditambahkan!';
+                $message_type = 'success';
+            } catch (Exception $e) {
+                $message = $e->getMessage();
+                $message_type = 'error';
+            }
+            break;
+
+        case 'update':
+            try {
+                $target_id = filter_var($_POST['id'] ?? '', FILTER_VALIDATE_INT);
+                $username = trim((string)($_POST['username'] ?? ''));
+                $nama_lengkap = trim((string)($_POST['nama_lengkap'] ?? ''));
+                $email = trim((string)($_POST['email'] ?? ''));
+                $new_role = trim((string)($_POST['role'] ?? ''));
+
+                if ($target_id === false || $target_id <= 0) {
+                    throw new Exception('ID user tidak valid!');
+                }
+                if ($username === '' || $nama_lengkap === '' || $new_role === '') {
+                    throw new Exception('Username, nama lengkap, dan role wajib diisi!');
+                }
+                if (!in_array($new_role, $allowed_roles, true)) {
+                    throw new Exception('Role tidak valid!');
+                }
+                if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    throw new Exception('Format email tidak valid!');
+                }
+                if ($target_id === intval($_SESSION['user_id']) && $new_role !== 'admin') {
+                    throw new Exception('Anda tidak dapat menurunkan role akun Anda sendiri!');
+                }
+
+                $db->beginTransaction();
+
+                $target_stmt = $db->prepare("SELECT id, role FROM users WHERE id = :id FOR UPDATE");
+                $target_stmt->bindValue(':id', $target_id, PDO::PARAM_INT);
+                $target_stmt->execute();
+                $target_row = $target_stmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$target_row) {
+                    throw new Exception('User tidak ditemukan!');
+                }
+
+                if ($target_row['role'] === 'admin' && $new_role !== 'admin') {
+                    $admin_stmt = $db->prepare("SELECT id FROM users WHERE role = 'admin' FOR UPDATE");
+                    $admin_stmt->execute();
+                    $admin_rows = $admin_stmt->fetchAll(PDO::FETCH_ASSOC);
+                    if (count($admin_rows) <= 1) {
+                        throw new Exception('Tidak dapat menurunkan role admin terakhir! Minimal harus ada satu akun admin.');
+                    }
+                }
+
+                $dup_stmt = $db->prepare("SELECT id FROM users WHERE username = :username AND id != :id LIMIT 1");
+                $dup_stmt->bindValue(':username', $username);
+                $dup_stmt->bindValue(':id', $target_id, PDO::PARAM_INT);
+                $dup_stmt->execute();
+                if ($dup_stmt->fetch(PDO::FETCH_ASSOC)) {
+                    throw new Exception('Username "' . $username . '" sudah digunakan oleh user lain!');
+                }
+
+                $user->id = $target_id;
+                $user->username = $username;
+                $user->nama_lengkap = $nama_lengkap;
+                $user->email = $email;
+                $user->role = $new_role;
+
+                if (!$user->update()) {
+                    throw new Exception('Gagal memperbarui user!');
+                }
+
+                $db->commit();
+                $message = 'User berhasil diperbarui!';
+                $message_type = 'success';
+            } catch (Exception $e) {
+                if ($db->inTransaction()) {
+                    $db->rollBack();
+                }
+                $message = $e->getMessage();
+                $message_type = 'error';
+            }
+            break;
+
+        case 'delete':
+            try {
+                $target_id = filter_var($_POST['id'] ?? '', FILTER_VALIDATE_INT);
+                if ($target_id === false || $target_id <= 0) {
+                    throw new Exception('ID user tidak valid!');
+                }
+                if ($target_id === intval($_SESSION['user_id'])) {
+                    throw new Exception('Anda tidak dapat menghapus akun Anda sendiri!');
+                }
+
+                $db->beginTransaction();
+
+                $target_stmt = $db->prepare("SELECT id, role FROM users WHERE id = :id FOR UPDATE");
+                $target_stmt->bindValue(':id', $target_id, PDO::PARAM_INT);
+                $target_stmt->execute();
+                $target_row = $target_stmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$target_row) {
+                    throw new Exception('User tidak ditemukan!');
+                }
+
+                if ($target_row['role'] === 'admin') {
+                    $admin_stmt = $db->prepare("SELECT id FROM users WHERE role = 'admin' FOR UPDATE");
+                    $admin_stmt->execute();
+                    $admin_rows = $admin_stmt->fetchAll(PDO::FETCH_ASSOC);
+                    if (count($admin_rows) <= 1) {
+                        throw new Exception('Tidak dapat menghapus admin terakhir! Minimal harus ada satu akun admin.');
+                    }
+                }
+
+                $user->id = $target_id;
+                if (!$user->delete()) {
+                    throw new Exception('Gagal menghapus user!');
+                }
+
+                $db->commit();
+                $message = 'User berhasil dihapus!';
+                $message_type = 'success';
+            } catch (Exception $e) {
+                if ($db->inTransaction()) {
+                    $db->rollBack();
+                }
+                $message = $e->getMessage();
+                $message_type = 'error';
+            }
+            break;
+
+        case 'change_password':
+            try {
+                $target_id = filter_var($_POST['id'] ?? '', FILTER_VALIDATE_INT);
+                $new_password = (string)($_POST['new_password'] ?? '');
+
+                if ($target_id === false || $target_id <= 0) {
+                    throw new Exception('ID user tidak valid!');
+                }
+                if (strlen($new_password) < PASSWORD_MIN_LENGTH) {
+                    throw new Exception('Password baru minimal harus ' . PASSWORD_MIN_LENGTH . ' karakter!');
+                }
+
+                $user->id = $target_id;
+                if (!$user->readOne()) {
+                    throw new Exception('User tidak ditemukan!');
+                }
+                if (!$user->changePassword($new_password)) {
+                    throw new Exception('Gagal mengubah password!');
+                }
+
+                $message = 'Password berhasil diubah!';
+                $message_type = 'success';
+            } catch (Exception $e) {
+                $message = $e->getMessage();
+                $message_type = 'error';
+            }
+            break;
     }
 }
 
@@ -113,8 +253,8 @@ $stmt = $user->readAll();
             <!-- Content -->
             <div class="content">
                 <?php if ($message): ?>
-                    <div class="alert alert-<?php echo $message_type; ?>">
-                        <?php echo $message; ?>
+                    <div class="alert alert-<?php echo htmlspecialchars($message_type, ENT_QUOTES, 'UTF-8'); ?>">
+                        <?php echo htmlspecialchars($message, ENT_QUOTES, 'UTF-8'); ?>
                     </div>
                 <?php endif; ?>
 
@@ -122,6 +262,7 @@ $stmt = $user->readAll();
                 <div class="form-container">
                     <h2>Tambah User Baru</h2>
                     <form method="POST">
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="action" value="create">
                         
                         <div class="form-row">
@@ -130,8 +271,8 @@ $stmt = $user->readAll();
                                 <input type="text" id="username" name="username" required>
                             </div>
                             <div class="form-group">
-                                <label for="password">Password</label>
-                                <input type="password" id="password" name="password" required>
+                                <label for="password">Password (minimal <?php echo PASSWORD_MIN_LENGTH; ?> karakter)</label>
+                                <input type="password" id="password" name="password" minlength="<?php echo PASSWORD_MIN_LENGTH; ?>" required>
                             </div>
                         </div>
 
@@ -182,26 +323,26 @@ $stmt = $user->readAll();
                         <tbody>
                             <?php while ($row = $stmt->fetch(PDO::FETCH_ASSOC)): ?>
                             <tr>
-                                <td><?php echo $row['id']; ?></td>
-                                <td><?php echo $row['username']; ?></td>
-                                <td><?php echo $row['nama_lengkap']; ?></td>
-                                <td><?php echo $row['email'] ?: '-'; ?></td>
+                                <td><?php echo (int)$row['id']; ?></td>
+                                <td><?php echo htmlspecialchars($row['username'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo htmlspecialchars($row['nama_lengkap'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo $row['email'] ? htmlspecialchars($row['email'], ENT_QUOTES, 'UTF-8') : '-'; ?></td>
                                 <td>
                                     <span class="badge <?php 
                                         echo $row['role'] === 'admin' ? 'badge-danger' : 
                                             ($row['role'] === 'kasir' ? 'badge-success' : 'badge-warning'); 
                                     ?>">
-                                        <?php echo ucfirst($row['role']); ?>
+                                        <?php echo ucfirst(htmlspecialchars($row['role'], ENT_QUOTES, 'UTF-8')); ?>
                                     </span>
                                 </td>
                                 <td><?php echo date('d/m/Y', strtotime($row['created_at'])); ?></td>
                                 <td>
-                                    <button onclick="editUser(<?php echo htmlspecialchars(json_encode($row)); ?>)" 
+                                    <button onclick="editUser(<?php echo htmlspecialchars(json_encode($row), ENT_QUOTES, 'UTF-8'); ?>)" 
                                             class="btn btn-warning btn-sm">Edit</button>
-                                    <button onclick="changePassword(<?php echo $row['id']; ?>, '<?php echo $row['username']; ?>')" 
+                                    <button onclick="changePassword(<?php echo (int)$row['id']; ?>, <?php echo htmlspecialchars(json_encode($row['username']), ENT_QUOTES, 'UTF-8'); ?>)" 
                                             class="btn btn-info btn-sm">Password</button>
                                     <?php if ($row['id'] != $_SESSION['user_id']): ?>
-                                    <button onclick="deleteUser(<?php echo $row['id']; ?>)" 
+                                    <button onclick="deleteUser(<?php echo (int)$row['id']; ?>)" 
                                             class="btn btn-danger btn-sm">Hapus</button>
                                     <?php endif; ?>
                                 </td>
@@ -219,6 +360,7 @@ $stmt = $user->readAll();
         <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: white; padding: 30px; border-radius: 10px; width: 90%; max-width: 600px; max-height: 90%; overflow-y: auto;">
             <h2>Edit User</h2>
             <form method="POST" id="editForm">
+                <?php echo csrf_field(); ?>
                 <input type="hidden" name="action" value="update">
                 <input type="hidden" name="id" id="edit_id">
                 
@@ -261,6 +403,7 @@ $stmt = $user->readAll();
         <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: white; padding: 30px; border-radius: 10px; width: 90%; max-width: 400px;">
             <h2>Ubah Password</h2>
             <form method="POST" id="passwordForm">
+                <?php echo csrf_field(); ?>
                 <input type="hidden" name="action" value="change_password">
                 <input type="hidden" name="id" id="password_user_id">
                 
@@ -270,8 +413,8 @@ $stmt = $user->readAll();
                 </div>
                 
                 <div class="form-group">
-                    <label for="new_password">Password Baru</label>
-                    <input type="password" id="new_password" name="new_password" required>
+                    <label for="new_password">Password Baru (minimal <?php echo PASSWORD_MIN_LENGTH; ?> karakter)</label>
+                    <input type="password" id="new_password" name="new_password" minlength="<?php echo PASSWORD_MIN_LENGTH; ?>" required>
                 </div>
 
                 <div style="display: flex; gap: 10px;">
@@ -311,10 +454,21 @@ $stmt = $user->readAll();
             if (confirm('Apakah Anda yakin ingin menghapus user ini?')) {
                 const form = document.createElement('form');
                 form.method = 'POST';
-                form.innerHTML = `
-                    <input type="hidden" name="action" value="delete">
-                    <input type="hidden" name="id" value="${id}">
-                `;
+
+                const fields = {
+                    csrf_token: <?php echo json_encode(csrf_token()); ?>,
+                    action: 'delete',
+                    id: String(id)
+                };
+
+                Object.entries(fields).forEach(([name, value]) => {
+                    const input = document.createElement('input');
+                    input.type = 'hidden';
+                    input.name = name;
+                    input.value = value;
+                    form.appendChild(input);
+                });
+
                 document.body.appendChild(form);
                 form.submit();
             }

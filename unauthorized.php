@@ -1,3 +1,6 @@
+<?php
+require_once 'config/config.php';
+?>
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -23,7 +26,10 @@
             </div>
 
             <div class="form-group">
-                <a href="logout.php" class="btn btn-secondary btn-full">Logout</a>
+                <form method="POST" action="logout.php" style="margin: 0;">
+                    <?php echo csrf_field(); ?>
+                    <button type="submit" class="btn btn-secondary btn-full">Logout</button>
+                </form>
             </div>
         </div>
     </div>

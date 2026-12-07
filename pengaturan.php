@@ -13,13 +13,17 @@ $message = '';
 $message_type = '';
 
 // Handle form submission
-if ($_POST && isset($_POST['action']) && $_POST['action'] === 'update') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'update') {
+    $ppn_val = max(0, min(100, floatval($_POST['ppn_persen'] ?? 10)));
+    $maks_diskon_val = max(0, min(100, floatval($_POST['maks_diskon_persen'] ?? 20)));
+
     $settings = [
         'nama_toko' => sanitizeInput($_POST['nama_toko'] ?? ''),
         'alamat_toko' => sanitizeInput($_POST['alamat_toko'] ?? ''),
         'telepon_toko' => sanitizeInput($_POST['telepon_toko'] ?? ''),
         'email_toko' => sanitizeInput($_POST['email_toko'] ?? ''),
-        'ppn_persen' => sanitizeInput($_POST['ppn_persen'] ?? '10'),
+        'ppn_persen' => (string)$ppn_val,
+        'maks_diskon_persen' => (string)$maks_diskon_val,
         'footer_struk' => sanitizeInput($_POST['footer_struk'] ?? ''),
         'warna_primary' => sanitizeInput($_POST['warna_primary'] ?? '#667eea'),
         'warna_secondary' => sanitizeInput($_POST['warna_secondary'] ?? '#764ba2'),
@@ -79,8 +83,8 @@ $settings = $pengaturan->getAll();
             <!-- Content -->
             <div class="content">
                 <?php if ($message): ?>
-                    <div class="alert alert-<?php echo $message_type; ?>">
-                        <?php echo $message; ?>
+                    <div class="alert alert-<?php echo htmlspecialchars($message_type, ENT_QUOTES, 'UTF-8'); ?>">
+                        <?php echo htmlspecialchars($message, ENT_QUOTES, 'UTF-8'); ?>
                     </div>
                 <?php endif; ?>
 
@@ -88,6 +92,7 @@ $settings = $pengaturan->getAll();
                 <div class="form-container">
                     <h2>Pengaturan Umum</h2>
                     <form method="POST">
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="action" value="update">
                         
                         <div class="form-group">
@@ -125,6 +130,16 @@ $settings = $pengaturan->getAll();
                                    min="0" max="100" step="0.1" required>
                             <small style="color: #666; display: block; margin-top: 5px;">
                                 Persentase Pajak Pertambahan Nilai (PPN) yang akan diterapkan pada setiap transaksi penjualan
+                            </small>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="maks_diskon_persen">Batas Maksimal Diskon Transaksi Admin (%)</label>
+                            <input type="number" id="maks_diskon_persen" name="maks_diskon_persen" 
+                                   value="<?php echo htmlspecialchars($settings['maks_diskon_persen'] ?? '20'); ?>" 
+                                   min="0" max="100" step="0.1" required>
+                            <small style="color: #666; display: block; margin-top: 5px;">
+                                Batas maksimal diskon transaksi (persen dari subtotal) yang dapat diberikan oleh Admin di POS
                             </small>
                         </div>
 
